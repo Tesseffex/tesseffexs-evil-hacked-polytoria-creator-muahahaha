@@ -35,6 +35,7 @@ public partial class NetworkedObject : IScriptObject
 	private int _sequence = 0;
 	private World _game = null!;
 	private bool _isReplicating = true;
+	internal bool IsApplyingNetProp => !_isReplicating;
 	private bool _isDeleted = false;
 	internal int LuauObjectID;
 
@@ -43,6 +44,7 @@ public partial class NetworkedObject : IScriptObject
 
 	private static readonly ConditionalWeakTable<Type, PropertyInfo[]> _editablePropertiesCache = [];
 	private static readonly ConditionalWeakTable<Type, PropertyInfo[]> _scriptPropertiesCache = [];
+	private static readonly ConcurrentDictionary<Type, (PropertyInfo[], PropertyInfo[])> _cleanupPropertiesCache = new();
 	private static readonly ConcurrentDictionary<NetworkedObject, Node> _netObjToProxy = new();
 	private static readonly ConcurrentDictionary<Node, NetworkedObject> _proxyToNetObj = new();
 
@@ -80,6 +82,10 @@ public partial class NetworkedObject : IScriptObject
 				while (childIdx < siblings.Count && !ReferenceEquals(siblings[childIdx], selfpreI)) childIdx++;
 				if (childIdx < siblings.Count) siblings.RemoveAt(childIdx);
 				preI.ChildRemoved.Invoke(selfpreI);
+				if (Highlight.ActiveHighlights.Count > 0 && (selfpreI is Dynamic || selfpreI is Highlight || selfpreI is IGroup))
+				{
+					Highlight.ScheduleHierarchyRefresh();
+				}
 			}
 
 			UnregisterName();
@@ -121,6 +127,10 @@ public partial class NetworkedObject : IScriptObject
 				postI.Children.Add(selfpostI);
 				selfpostI.Index = postI.Children.Count - 1;
 				postI.ChildAdded.Invoke(selfpostI);
+				if (Highlight.ActiveHighlights.Count > 0 && (selfpostI is Dynamic || selfpostI is Highlight || selfpostI is IGroup))
+				{
+					Highlight.ScheduleHierarchyRefresh();
+				}
 			}
 		}
 	}
@@ -200,6 +210,7 @@ public partial class NetworkedObject : IScriptObject
 			{
 				preI.RemoveNameFromParent();
 			}
+			UnregisterName();
 			_name = value;
 			ReenforceName();
 			if (this is Instance postI)
@@ -358,7 +369,6 @@ public partial class NetworkedObject : IScriptObject
 		if (!Globals.UseNodes) return;
 		Node n = CreateGDNode();
 		OverrideGDNode(n);
-		InitGDNode();
 	}
 
 	internal void ReenforceName()
@@ -731,48 +741,54 @@ public partial class NetworkedObject : IScriptObject
 
 	private void CleanupProperties()
 	{
-		foreach (PropertyInfo propInfo in GetScriptProperties())
+		(PropertyInfo[] signals, PropertyInfo[] refs) = _cleanupPropertiesCache.GetOrAdd(GetType(), _ =>
 		{
-			if (propInfo.PropertyType.IsAssignableTo(typeof(PTSignal)))
+			PropertyInfo[] props = [.. GetScriptProperties()];
+			return ([.. props.Where(p => p.PropertyType.IsAssignableTo(typeof(PTSignal)))],
+				[.. props.Where(p => !p.PropertyType.IsAssignableTo(typeof(PTSignal)) &&
+					(p.PropertyType.IsAssignableTo(typeof(NetworkedObject)) || p.PropertyType.IsAssignableTo(typeof(RefCounted))) &&
+					!p.IsDefined(typeof(IgnoreCleanupAttribute)))]);
+		});
+
+		foreach (PropertyInfo propInfo in signals)
+		{
+			// Disconnect all signals
+			object? val = propInfo.GetValue(this);
+			if (val is PTSignal signal)
 			{
-				// Disconnect all signals
-				object? val = propInfo.GetValue(this);
-				if (val is PTSignal signal)
-				{
-					signal.DisconnectAll(propInfo.PropertyType == typeof(PTSignal));
-				}
+				signal.DisconnectAll(propInfo.PropertyType == typeof(PTSignal));
 			}
-			else if (propInfo.PropertyType.IsAssignableTo(typeof(NetworkedObject)) || propInfo.PropertyType.IsAssignableTo(typeof(RefCounted)))
+		}
+
+		foreach (PropertyInfo propInfo in refs)
+		{
+			// Null references to other NetworkedObjects
+			try
 			{
-				if (propInfo.IsDefined(typeof(IgnoreCleanupAttribute))) continue;
-				// Null references to other NetworkedObjects
-				try
-				{
-					propInfo.SetValue(this, null);
-				}
-				catch { }
+				propInfo.SetValue(this, null);
 			}
+			catch { }
 		}
 	}
 
-	private void InvokeEnterTree()
+	private void InvokeEnterTree(bool moved = true)
 	{
 		if (this is Instance i)
 		{
 			foreach (Instance item in i.GetChildren())
 			{
-				item.InvokeEnterTree();
+				item.InvokeEnterTree(false);
 			}
 		}
 
 		foreach (NetworkedObject item in _nonInstanceChildren ?? [])
 		{
-			item.InvokeEnterTree();
+			item.InvokeEnterTree(false);
 		}
 
 		try
 		{
-			EnterTreeRecheck();
+			EnterTreeRecheck(moved || this is not Dynamic);
 			EnterTree();
 		}
 		catch (Exception ex)
@@ -860,7 +876,7 @@ public partial class NetworkedObject : IScriptObject
 	public virtual void CreatorInserted() { }
 #endif
 
-	private void EnterTreeRecheck()
+	private void EnterTreeRecheck(bool attach = true)
 	{
 		if (IsDeleted) return;
 
@@ -894,7 +910,7 @@ public partial class NetworkedObject : IScriptObject
 			ChunkBroadcastOverride = false;
 		}
 
-		if (GDNode != null && NetworkParent != null)
+		if (attach && GDNode != null && NetworkParent != null)
 		{
 			if (!Node.IsInstanceValid(NetworkParent.SlotNode)) return;
 			Node? parent = GDNode.GetParentOrNull<Node>();
@@ -1182,7 +1198,6 @@ public partial class NetworkedObject : IScriptObject
 			ClassName = ClassName,
 			Authority = NetworkAuthority,
 			Props = GetNetPropReplicateData(),
-			NodePath = NetworkPath,
 			ParentNodePath = NetworkParent?.NetworkPath ?? "",
 			ParentNodeID = NetworkParent?.NetworkedObjectID ?? "",
 			NetworkID = NetworkedObjectID,
@@ -1257,6 +1272,11 @@ public partial class NetworkedObject : IScriptObject
 
 	public void SetNetworkAuthority(int peerID, bool recursive = true)
 	{
+		if (NetworkAuthority != peerID && ShouldReplicate && NetworkedObjectID != "" && Root?.Network?.IsServer == true)
+		{
+			_sequence++;
+			Rpc(nameof(NetRecvNetworkAuthority), peerID, _sequence);
+		}
 		NetworkAuthority = peerID;
 		if (recursive)
 		{
@@ -1265,6 +1285,14 @@ public partial class NetworkedObject : IScriptObject
 				item.SetNetworkAuthority(peerID, true);
 			}
 		}
+	}
+
+	[NetRpc(AuthorityMode.Server, TransferMode = TransferMode.Reliable)]
+	private void NetRecvNetworkAuthority(int peerID, int sequence)
+	{
+		if (sequence <= AppliedSequence) return;
+		AppliedSequence = sequence;
+		SetNetworkAuthority(peerID, false);
 	}
 
 	internal NetworkedObject[] GetNetworkDescendants()
@@ -1338,7 +1366,7 @@ public partial class NetworkedObject : IScriptObject
 		{
 			try
 			{
-				RecvPropUpdate(prop.Name, prop.ValueRaw, prop.Sequence);
+				RecvPropUpdate(prop.Index, prop.ValueRaw, prop.Sequence);
 			}
 			catch (Exception ex)
 			{
@@ -1375,7 +1403,7 @@ public partial class NetworkedObject : IScriptObject
 			{
 				replicateData.Add(new NetPropReplicateData
 				{
-					Name = entry.Name,
+					Index = (ushort)entry.Index,
 					ValueRaw = entry.Serialize(value),
 					Sequence = GetSequenceForProp(entry)
 				});
@@ -1391,9 +1419,9 @@ public partial class NetworkedObject : IScriptObject
 		{ NetID = NetworkedObjectID };
 	}
 
-	internal void RecvPropUpdate(string propName, byte[] propValueRaw, long sequence)
+	internal void RecvPropUpdate(int propIndex, byte[] propValueRaw, long sequence)
 	{
-		PropSyncProp? entry = PropSyncRegistry.GetProp(GetType(), propName);
+		PropSyncProp? entry = PropSyncRegistry.GetProp(GetType(), propIndex);
 
 		if (entry == null) return;
 
@@ -1410,7 +1438,7 @@ public partial class NetworkedObject : IScriptObject
 		}
 		catch (Exception ex)
 		{
-			PT.PrintErr("Failed to deserialize prop ", propName, " on ", GetType().Name, ": ", ex);
+			PT.PrintErr("Failed to deserialize prop ", entry.Name, " on ", GetType().Name, ": ", ex);
 			return;
 		}
 
@@ -1641,6 +1669,10 @@ public partial class NetworkedObject : IScriptObject
 
 		if (Root.Network.IsServer)
 		{
+			if (entry.TransferMode == TransferMode.Reliable && entry.TransferChannel == 0)
+			{
+				Root.Network.PropSync.BroadcastBatchedProps();
+			}
 			Root.Network.NetInstance.BroadcastMessage(msg, entry.TransferMode, entry.TransferChannel);
 		}
 		else
@@ -1678,6 +1710,10 @@ public partial class NetworkedObject : IScriptObject
 		if (Globals.UseLogRPC)
 		{
 			PT.Print($"RPCID {id} {methodName} ({msg.Length.Bytes().Kilobytes}kb) ({args?.Length ?? 0} args)");
+		}
+		if (Root.Network.IsServer && entry.TransferMode == TransferMode.Reliable && entry.TransferChannel == 0)
+		{
+			Root.Network.PropSync.BroadcastBatchedProps();
 		}
 		Root.Network.NetInstance.SendMessage(id, msg, entry.TransferMode, entry.TransferChannel);
 	}
@@ -1779,6 +1815,32 @@ public partial class NetworkedObject : IScriptObject
 		InitGDNode();
 	}
 
+	private void RunProcess(double delta)
+	{
+		if (IsDeleted) return;
+		try
+		{
+			Process(delta);
+		}
+		catch (Exception ex)
+		{
+			PT.PrintErr(ex);
+		}
+	}
+
+	private void RunPhysicsProcess(double delta)
+	{
+		if (IsDeleted) return;
+		try
+		{
+			PhysicsProcess(delta);
+		}
+		catch (Exception ex)
+		{
+			PT.PrintErr(ex);
+		}
+	}
+
 	public void SetProcess(bool enabled)
 	{
 		if (IsDeleted) return;
@@ -1786,13 +1848,13 @@ public partial class NetworkedObject : IScriptObject
 		if (enabled)
 		{
 			if (_processRegistered) return;
-			Globals.GodotProcess += Process;
+			Globals.GodotProcess += RunProcess;
 			_processRegistered = true;
 		}
 		else
 		{
 			if (!_processRegistered) return;
-			Globals.GodotProcess -= Process;
+			Globals.GodotProcess -= RunProcess;
 			_processRegistered = false;
 		}
 	}
@@ -1804,13 +1866,13 @@ public partial class NetworkedObject : IScriptObject
 		if (enabled)
 		{
 			if (_physicsProcessRegistered) return;
-			Globals.GodotPhysicsProcess += PhysicsProcess;
+			Globals.GodotPhysicsProcess += RunPhysicsProcess;
 			_physicsProcessRegistered = true;
 		}
 		else
 		{
 			if (!_physicsProcessRegistered) return;
-			Globals.GodotPhysicsProcess -= PhysicsProcess;
+			Globals.GodotPhysicsProcess -= RunPhysicsProcess;
 			_physicsProcessRegistered = false;
 		}
 	}
