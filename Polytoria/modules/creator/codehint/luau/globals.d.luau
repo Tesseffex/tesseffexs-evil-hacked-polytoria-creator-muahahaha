@@ -26,8 +26,6 @@ declare function tick(): number
 
 declare function time(): number
 
-declare function require(moduleScript: (ModuleScript)): any
-
 declare function pcall(f: (...any) -> (boolean, any))
 
 declare world: World
